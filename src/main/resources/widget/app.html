@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Explorer</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface: #ffffff; --raised: #f5f5f4; --text: #1c1c1b; --muted: #5f5e5a;
+    --line: #dddcd8; --accent: #2566b8; --error: #b3261e;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface: #1c1c1b; --raised: #2a2a28; --text: #f2f1ee; --muted: #b5b3ac;
+    --line: #42413e; --accent: #7db2f0; --error: #ffb4ab;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--surface); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  #app { padding: 16px; }
+  h2 { margin: 0; font-size: 17px; }
+  h3 { margin: 0; font-size: 15px; }
+  p { margin: 0; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .error { color: var(--error); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+  .toolbar input { flex: 1 1 160px; }
+  input, select, button {
+    min-height: 36px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px;
+    background: var(--surface); color: var(--text); font: inherit;
+  }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+  .card { display: grid; gap: 6px; padding: 12px; text-align: left; }
+  .card:hover { background: var(--raised); }
+  .card[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .headline { font-size: 22px; font-weight: 600; }
+  .details { display: grid; gap: 12px; margin-top: 12px; padding: 14px; border-radius: 8px; background: var(--raised); }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin: 0; }
+  .facts dd { margin: 0; font-weight: 600; }
+  #map { height: 340px; border: 1px solid var(--line); border-radius: 8px; z-index: 0; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .primary { border-color: var(--accent); background: var(--accent); color: var(--surface); }
+  svg { display: block; width: 100%; height: auto; }
+  svg text { fill: var(--muted); font-size: 12px; }
+  .plot-line { fill: none; stroke: var(--accent); stroke-width: 2; }
+  .plot-dot { fill: var(--accent); stroke: var(--raised); stroke-width: 2; }
+  .plot-hit { fill: transparent; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+  (() => {
+    const app = document.getElementById("app");
+    // Athena exposes the saved state as `state`; the Apps SDK calls it `widgetState`.
+    const ui = { query: "", sortKey: "", view: "list", selectedId: null, ...(window.openai?.widgetState ?? window.openai?.state) };
+    let data = null;
+    let details = null;
+    let detailsError = "";
+
+    // ---------- DOM helpers (text only, so API data is never parsed as HTML) ----------
+    function build(node, attributes, children) {
+      for (const [key, value] of Object.entries(attributes)) {
+        if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+        else if (value !== false && value != null) node.setAttribute(key, value);
+      }
+      node.append(...children.flat().filter((child) => child != null));
+      return node;
+    }
+    const h = (tag, attributes = {}, ...children) => build(document.createElement(tag), attributes, children);
+    const s = (tag, attributes = {}, ...children) =>
+      build(document.createElementNS("http://www.w3.org/2000/svg", tag), attributes, children);
+
+    // ---------- Host bridge ----------
+    const saveState = () => window.openai?.setWidgetState?.({ ...ui });
+
+    async function callTool(name, args) {
+      if (!window.openai?.callTool) throw new Error("Interactive calls are only available inside Athena.");
+      const reply = await window.openai.callTool(name, args);
+      const response = reply?.structuredContent ? reply : (reply?.result ?? reply);
+      const message = response?.content?.find?.((part) => part.type === "text")?.text;
+      if (response?.isError || !response?.structuredContent) throw new Error(message || "The tool returned no data.");
+      return response.structuredContent;
+    }
+
+    // ---------- Interactions ----------
+    async function select(id) {
+      ui.selectedId = ui.selectedId === id ? null : id;
+      saveState();
+      await loadDetails();
+    }
+
+    async function loadDetails() {
+      const id = ui.selectedId;
+      details = null;
+      detailsError = "";
+      renderResults();
+      renderDetails();
+      if (!id) return;
+      try {
+        const result = await callTool("get_place_details", { id });
+        if (ui.selectedId === id) details = result;
+      } catch (error) {
+        if (ui.selectedId === id) detailsError = error.message;
+      }
+      if (ui.selectedId !== id) return;
+      renderDetails();
+      // The host caps the widget height, so the panel can start below the fold.
+      document.getElementById("details").scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    }
+
+    const askAthena = (title) =>
+      window.openai?.sendFollowUpMessage?.({ prompt: `What should I pack for a trip to ${title} this week?` });
+
+    function visibleItems() {
+      const query = ui.query.trim().toLowerCase();
+      const metric = (item) => item.metrics.find(({ key }) => key === ui.sortKey)?.value ?? -Infinity;
+      return data.items
+        .filter((item) => `${item.title} ${item.subtitle} ${item.status}`.toLowerCase().includes(query))
+        .sort((a, b) => (ui.sortKey ? metric(b) - metric(a) : a.title.localeCompare(b.title)));
+    }
+
+    // ---------- Views ----------
+    function toolbar() {
+      const metrics = data.items[0]?.metrics ?? [];
+      const sort = h(
+        "select",
+        { "aria-label": "Sort by", onchange: (event) => { ui.sortKey = event.target.value; saveState(); renderResults(); } },
+        h("option", { value: "" }, "Name (A–Z)"),
+        metrics.map(({ key, label }) => h("option", { value: key }, `${label} (high to low)`)),
+      );
+      sort.value = ui.sortKey;
+      const search = h("input", {
+        type: "search",
+        placeholder: "Filter results",
+        "aria-label": "Filter results",
+        oninput: (event) => { ui.query = event.target.value; renderResults(); },
+        onchange: saveState,
+      });
+      search.value = ui.query;
+      return h("div", { class: "toolbar" }, search, sort, hasCoordinates() ? viewToggle() : null);
+    }
+
+    function viewToggle() {
+      const label = () => (ui.view === "map" ? "Show list" : "Show map");
+      const toggle = h("button", { type: "button", onclick: () => {
+        ui.view = ui.view === "map" ? "list" : "map";
+        toggle.textContent = label();
+        saveState();
+        renderResults();
+      } }, label());
+      return toggle;
+    }
+
+    function card(item) {
+      const [headline, ...others] = item.metrics;
+      return h(
+        "button",
+        { class: "card", type: "button", "data-id": item.id, "aria-pressed": String(ui.selectedId === item.id), onclick: () => select(item.id) },
+        h("strong", {}, item.title),
+        h("span", { class: "muted" }, item.subtitle),
+        headline && h("span", { class: "headline" }, `${headline.value} ${headline.unit}`),
+        h("span", {}, item.status),
+        h("span", { class: "muted" }, others.map((m) => `${m.label} ${m.value} ${m.unit}`).join(" · ")),
+      );
+    }
+
+    function renderResults() {
+      const results = document.getElementById("results");
+      const items = visibleItems();
+      const focusedId = document.activeElement?.dataset?.id;
+      if (!items.length) results.replaceChildren(h("p", { class: "muted" }, "No results match this filter."));
+      else if (ui.view === "map" && hasCoordinates()) renderMap(results, items);
+      else results.replaceChildren(h("div", { class: "grid" }, items.map(card)));
+      if (focusedId) results.querySelector(`[data-id="${CSS.escape(focusedId)}"]`)?.focus();
+    }
+
+    // ---------- Map (Leaflet is only downloaded when the map is opened) ----------
+    const LEAFLET = "https://unpkg.com/leaflet@1.9.4/dist/leaflet";
+    let leaflet = null;
+    let map = null;
+
+    const hasCoordinates = () => data.items.some(({ latitude, longitude }) => latitude != null && longitude != null);
+
+    function loadLeaflet() {
+      leaflet ??= new Promise((resolve, reject) => {
+        const asset = { crossorigin: "", onerror: () => reject(new Error("The map could not be loaded.")) };
+        document.head.append(
+          h("link", { ...asset, rel: "stylesheet", href: `${LEAFLET}.css`, integrity: "sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" }),
+          h("script", { ...asset, src: `${LEAFLET}.js`, integrity: "sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=", onload: () => resolve(window.L) }),
+        );
+      });
+      return leaflet;
+    }
+
+    async function renderMap(results, items) {
+      map ??= { node: h("div", { id: "map" }, "Loading map…") };
+      if (!map.node.isConnected) results.replaceChildren(map.node);
+      map.items = items;
+      try {
+        const L = await loadLeaflet();
+        if (!map.node.isConnected || map.items !== items) return;
+        if (!map.view) {
+          map.node.replaceChildren();
+          map.view = L.map(map.node, { scrollWheelZoom: false });
+          L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            maxZoom: 19,
+            referrerPolicy: "strict-origin-when-cross-origin",
+            attribution: "&copy; OpenStreetMap contributors",
+          }).addTo(map.view);
+          map.markers = L.featureGroup().addTo(map.view);
+        }
+        map.view.invalidateSize();
+        drawMarkers(L, items);
+      } catch (error) {
+        map = leaflet = null;
+        results.replaceChildren(h("p", { class: "error", role: "alert" }, error.message));
+      }
+    }
+
+    function drawMarkers(L, items) {
+      const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+      map.markers.clearLayers();
+      for (const item of items.filter(({ latitude, longitude }) => latitude != null && longitude != null)) {
+        const [headline] = item.metrics;
+        const selected = item.id === ui.selectedId;
+        L.circleMarker([item.latitude, item.longitude], { radius: selected ? 12 : 8, color: accent, weight: 2, fillOpacity: selected ? 0.9 : 0.5 })
+          .bindTooltip(h("span", {}, headline ? `${item.title}: ${headline.value} ${headline.unit}` : item.title))
+          .on("click", () => select(item.id))
+          .addTo(map.markers);
+      }
+      // Only move the camera when the set of places changes, not on every selection.
+      const shown = items.map(({ id }) => id).sort().join();
+      if (shown !== map.shown) map.view.fitBounds(map.markers.getBounds(), { padding: [32, 32], maxZoom: 10, animate: false });
+      map.shown = shown;
+    }
+
+    function lineChart({ label, unit, points }) {
+      const [width, height, padX, padY] = [560, 150, 28, 28];
+      const values = points.map(({ value }) => value);
+      const [min, max] = [Math.min(...values), Math.max(...values)];
+      const x = (index) => padX + (index * (width - 2 * padX)) / Math.max(points.length - 1, 1);
+      const y = (value) => height - padY - ((value - min) / (max - min || 1)) * (height - 2 * padY);
+      const day = (text) => (/^\d{4}-\d{2}-\d{2}$/.test(text) ? text.slice(5) : text);
+      const readout = h("p", { class: "muted", "aria-live": "polite" }, "Hover or tap a point for its value.");
+      const show = ({ label: name, value }) => { readout.textContent = `${day(name)}: ${value} ${unit}`; };
+      const labelled = new Set([values.indexOf(min), values.indexOf(max)]);
+      const step = (width - 2 * padX) / Math.max(points.length - 1, 1);
+
+      return h(
+        "div",
+        {},
+        h("p", {}, `${label} (${unit})`),
+        s(
+          "svg",
+          { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": points.map((p) => `${p.label}: ${p.value} ${unit}`).join("; ") },
+          s("polyline", { class: "plot-line", points: values.map((value, index) => `${x(index)},${y(value)}`).join(" ") }),
+          points.map((point, index) => [
+            s("circle", { class: "plot-dot", cx: x(index), cy: y(point.value), r: 5 }),
+            labelled.has(index) ? s("text", { x: x(index), y: y(point.value) - 10, "text-anchor": "middle" }, String(point.value)) : null,
+            s("text", { x: x(index), y: height - 6, "text-anchor": "middle" }, day(point.label)),
+            s("rect", {
+              class: "plot-hit", x: x(index) - step / 2, y: 0, width: step, height,
+              onpointerenter: () => show(point), onclick: () => show(point),
+            }),
+          ]).flat(),
+        ),
+        readout,
+      );
+    }
+
+    const renderDetails = () => document.getElementById("details").replaceChildren(...[detailsPanel()].filter(Boolean));
+
+    function detailsPanel() {
+      if (!ui.selectedId) return null;
+      if (detailsError) {
+        return h("section", { class: "details" },
+          h("p", { class: "error", role: "alert" }, detailsError),
+          h("div", { class: "actions" }, h("button", { type: "button", onclick: loadDetails }, "Try again")));
+      }
+      if (!details) return h("section", { class: "details", "aria-busy": "true" }, h("p", {}, "Loading details…"));
+      return h(
+        "section",
+        { class: "details" },
+        h("h3", {}, details.title),
+        h("dl", { class: "facts" }, details.facts.map(({ label, value }) =>
+          h("div", {}, h("dt", { class: "muted" }, label), h("dd", {}, value)))),
+        lineChart(details.series),
+        h("div", { class: "actions" },
+          h("button", { class: "primary", type: "button", onclick: () => askAthena(details.title) }, "Ask what to pack"),
+          h("button", { type: "button", onclick: () => select(ui.selectedId) }, "Close")),
+      );
+    }
+
+    function render() {
+      document.documentElement.dataset.theme = window.openai?.theme ?? "light";
+      if (!data) {
+        app.replaceChildren(h("p", { class: "muted" }, "Loading live data…"));
+        return;
+      }
+      if (!data.items.length) {
+        app.replaceChildren(h("p", {}, `Nothing found${data.notFound.length ? ` for ${data.notFound.join(", ")}` : ""}.`));
+        return;
+      }
+      const updated = new Date(data.fetchedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      app.replaceChildren(
+        h("h2", {}, data.title),
+        h("p", { class: "muted" }, `Live from ${data.source}, updated ${updated}`),
+        toolbar(),
+        h("div", { id: "results" }),
+        h("div", { id: "details" }),
+      );
+    }
+
+    function receive() {
+      const output = window.openai?.toolOutput;
+      // Athena repeats this event with a copy of the same output, for example after setWidgetState.
+      if (!output?.items || output.fetchedAt === data?.fetchedAt) return;
+      data = output;
+      if (!data.items.some(({ id }) => id === ui.selectedId)) ui.selectedId = null;
+      render();
+      if (data.items.length) loadDetails();
+    }
+
+    window.addEventListener("openai:set_globals", receive);
+    render();
+    receive();
+  })();
+</script>
+</body>
+</html>

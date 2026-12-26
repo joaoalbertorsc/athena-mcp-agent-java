@@ -1,0 +1,19 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: athena-mcp-agent
+  ai:
+    mcp:
+      server:
+        name: athena-mcp-agent
+        version: 0.1.0
+        protocol: STATELESS
+
+app:
+  version: ${RENDER_GIT_COMMIT:local}
+  open-meteo:
+    geocoding-url: https://geocoding-api.open-meteo.com/v1
+    forecast-url: https://api.open-meteo.com/v1/forecast
+    timeout: 8s
